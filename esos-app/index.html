@@ -1108,6 +1108,52 @@ function makeFillWorkbook({ JSZip, DOMParser, XMLSerializer }) {
     });
 
     const notes = [];
+
+    // ---- General: follow the uploaded template's own row layout ------------------------------------
+    // The General row numbers come from the blank template, which has 20 'Zone N' rows (26-45). When more
+    // zones are set on the Setup tab, Inspired's macro inserts extra 'Zone N' rows after Zone 20 and pushes
+    // every General row below them down. So: write each zone into its own 'Zone N' row, and move every
+    // answer from the first row after the zone list onwards by the same number of rows the template moved.
+    // The shift is only applied when a second label further down (Surveyor Comments) agrees with it.
+    if (paths['General'] && opts.generalLayout) {
+      const norm = (x) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().toLowerCase();
+      const sstG = await getSharedStrings();
+      const gDoc = await readXml(paths['General']);
+      const labG = [];
+      Array.from(gDoc.getElementsByTagNameNS(NS, 'row')).forEach(rw => {
+        const rn = parseInt(rw.getAttribute('r'), 10); if (!(rn >= 2)) return;
+        const o = { r: rn, c: '', d: '' };
+        Array.from(rw.getElementsByTagNameNS(NS, 'c')).forEach(c => {
+          const col = c.getAttribute('r').match(/^[A-Z]+/)[0];
+          if (col === 'C') o.c = norm(cellText(c, sstG)); else if (col === 'D') o.d = norm(cellText(c, sstG));
+        });
+        labG.push(o);
+      });
+      labG.sort((a, b) => a.r - b.r);
+      const findRow = (c, d) => { const x = labG.find(o => o.c === norm(c) && o.d === norm(d)); return x ? x.r : null; };
+      const L = opts.generalLayout;
+      const zoneRowOf = {};
+      labG.forEach(o => { const m = /^zone (\d+)$/.exec(o.d); if (m && o.c === norm(L.zoneBlock) && !zoneRowOf[m[1]]) zoneRowOf[m[1]] = o.r; });
+      const aRow = findRow(L.anchor.block, L.anchor.field), eRow = findRow(L.check.block, L.check.field);
+      const delta = aRow != null ? aRow - L.anchor.row : 0;
+      const agree = aRow != null && eRow != null && eRow - L.check.row === delta;
+      if (delta && agree) {
+        let moved = 0;
+        rows.forEach(r => { if (r.Sheet === 'General' && r.Block !== 'Zones' && hasVal(r.Row) && Number(r.Row) >= L.anchor.row) { r.Row = Number(r.Row) + delta; moved++; } });
+        if (opts.blockRows) for (const b of Object.keys(opts.blockRows)) opts.blockRows[b] = opts.blockRows[b].map(x => (Number(x) >= L.anchor.row ? Number(x) + delta : Number(x)));
+        notes.push(`General: template has ${delta > 0 ? delta + ' extra' : -delta + ' fewer'} zone row(s) - ${moved} answer(s) below the zone list moved ${delta > 0 ? 'down' : 'up'} ${Math.abs(delta)} row(s) to match`);
+      } else if (delta && !agree) {
+        notes.push('General: the template rows below the zone list do not match the expected layout - answers written to the standard rows, please check the General tab');
+      }
+      let zoneFixed = 0;
+      rows.forEach(r => {
+        if (r.Sheet !== 'General' || r.Block !== 'Zones') return;
+        const zr = zoneRowOf[String(Number(r.Instance))];
+        if (zr) { if (!hasVal(r.Row)) zoneFixed++; r.Row = zr; r.Overflow = ''; }
+      });
+      if (zoneFixed) notes.push(`General: ${zoneFixed} zone(s) beyond Zone 20 written into the template's extra Zone rows`);
+    }
+
     const generalRows = rows.filter(r => r.Sheet === 'General' && hasVal(r.Row));
     const templateRows = {};
     generalRows.forEach(r => { (templateRows[r.Block] = templateRows[r.Block] || new Set()).add(Number(r.Row)); });
@@ -1491,6 +1537,7 @@ function wbPlanNumbers(rows){return wbEngine().planNumbers(rows)}
 // Schema of every non-General block (instance rows + field rows) so the fill can re-point answers to the
 // uploaded template's real layout when blocks have been added to it.
 function wbBlockInfo(){const o={};ALL.forEach(sh=>{if(sh==='general')return;S[sh].blocks.forEach(b=>{if(!Array.isArray(b.inst)||!b.inst.length)return;const fields=b.f.filter(f=>f.length>5&&f[5]!=null).map(f=>[f[0],f[5]]);if(!fields.length)return;const k=S[sh].label+'|'+b.n;(o[k]=o[k]||[]).push({n:b.n,rep:!!b.rep||b.inst.length>1,inst:b.inst,fields})})});return o}
+function wbGeneralLayout(){const so=S.general.blocks.find(b=>b.n==='Site Overview'),sc=S.general.blocks.find(b=>b.n==='Surveyor Comments');const zr=S.zoneRows||[];const a=so&&so.f.find(f=>f.length>5&&f[5]!=null&&f[5]>(zr[zr.length-1]||0));const e=sc&&sc.f.find(f=>f.length>5&&f[5]!=null);if(!a||!e)return null;return{zoneBlock:'Site Overview',anchor:{block:'Site Overview',field:a[0],row:a[5]},check:{block:'Surveyor Comments',field:e[0],row:e[5]}}}
 function wbBlockRows(){const o={};S.general.blocks.forEach(b=>{if(Array.isArray(b.inst)&&b.inst.length)o[b.n]=b.f.filter(f=>f.length>5&&f[5]!=null).map(f=>f[5])});return o}
 // ---------- fill the Energy Survey Tool's Input/Output Onsite Data (port of two Inspired macros) ----------
 // ---------- Site Data Collection -> Energy Survey Tool "Input/Output Onsite Data" (port of Inspired VBA) ----------
@@ -2190,14 +2237,14 @@ async function fillRealWorkbook(sv,file){
  let buf;
  try{buf=await file.arrayBuffer()}catch(e){alert('Could not read that file — please try again');return}
  let res;
- try{res=await wbFillWorkbook(rows,buf,{blockRows:wbBlockRows(),blockInfo:wbBlockInfo()})}catch(e){console.error('fill failed',e);alert('Could not fill the workbook — '+(e&&e.message?e.message:'see console')+'. Make sure you selected the correct Inspired .xlsm file.');return}
+ try{res=await wbFillWorkbook(rows,buf,{blockRows:wbBlockRows(),blockInfo:wbBlockInfo(),generalLayout:wbGeneralLayout()})}catch(e){console.error('fill failed',e);alert('Could not fill the workbook — '+(e&&e.message?e.message:'see console')+'. Make sure you selected the correct Inspired .xlsm file.');return}
  if(!res.ok){
   const plan=wbPlanNumbers(rows);
   const goAhead=confirm('This workbook isn\'t set up for the amount of data in this survey yet.\n\nMissing columns:\n'+res.missingCols.map(m=>'• '+m).join('\n')+
    '\n\nTo fix this properly: open your BLANK Inspired workbook, go to the Setup tab, enter:\n  Number of Zones = '+plan.zones+'\n  Number of Fields for Population = '+plan.maxFields+
    '\nrun the Setup macro, save it, then pick that file here instead.\n\nOr press OK to fill anyway — entries that don\'t fit will be appended into the nearest cell instead of their own column/row, flagged below.');
   if(!goAhead)return;
-  try{res=await wbFillWorkbook(rows,buf,{force:true,blockRows:wbBlockRows(),blockInfo:wbBlockInfo()})}catch(e){console.error('forced fill failed',e);alert('Could not fill the workbook — '+(e&&e.message?e.message:'see console'));return}
+  try{res=await wbFillWorkbook(rows,buf,{force:true,blockRows:wbBlockRows(),blockInfo:wbBlockInfo(),generalLayout:wbGeneralLayout()})}catch(e){console.error('forced fill failed',e);alert('Could not fill the workbook — '+(e&&e.message?e.message:'see console'));return}
  }
  let fy=null;try{fy=localStorage.getItem(fyKey(sv))}catch(e){}
  if(!fy){const a=prompt('Which financial year is this project (e.g. 25)? This only names the file. The app reads it from the Energy Survey Tool\'s Report dates once you use Fill Survey Tool for this client.','25');fy='FY'+((a||'').replace(/\D/g,'').slice(-2)||'25');}
